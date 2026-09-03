@@ -1,168 +1,142 @@
-<p align="center">
-  <img src="docs/haw-logo.png" alt="HAW Kiel Logo" width="160"/>
-</p>
-
 # Config Drift Detector
 
-> **Automated Prevention of Code-to-Config Drift in CI/CD Pipelines**  
-> HAW Kiel — Advanced Software Engineering (Release Engineering)  
-> Team: Murali Udutha & Rakesh Reddy
+**Automated prevention of code-to-config drift in CI/CD pipelines.**
 
-[![Drift Check](https://github.com/UduthaMurali/config-drift-detector/actions/workflows/drift-check.yml/badge.svg)](https://github.com/UduthaMurali/config-drift-detector/actions/workflows/drift-check.yml)
+A developer adds `os.environ['STRIPE_SECRET']` to the code and forgets to add
+`STRIPE_SECRET` to the Kubernetes manifest. Tests pass. Review passes. The
+service crashes on deploy, in production, at the first request that touches that
+line.
 
+This tool catches it in the pull request.
 
----
+`Python` · `AST` · `Eclipse JDT` · `Tree-sitter` · `GitHub Actions` · `Docker`
 
-## What is Config Drift?
-
-Config drift occurs when environment variables referenced in **source code** are not declared in **deployment configuration** files (Kubernetes, Docker Compose, `.env`, Dockerfiles). This leads to runtime crashes in production — often only discovered after deployment.
-
-This tool performs **static multi-language analysis** to catch drift **before** code is merged.
-
----
-
-## Features
-
-- **Multi-language scanning**: Python (AST), Java (Eclipse JDT / regex fallback), C++ (Tree-sitter / regex fallback)
-- **Config format support**: Kubernetes YAML, Docker Compose, `.env` files, Dockerfiles
-- **Severity levels**: `critical` (no default) vs `warning` (has fallback default)
-- **GitHub Action**: Blocks PRs when critical drift is detected
-- **JSON output**: Machine-readable for CI pipelines
-- **`.driftignore`**: Suppress known false positives (PATH, JAVA_HOME, etc.)
+Built with [Murali Udutha](https://github.com/UduthaMurali) for Advanced
+Software Engineering (Release Engineering), FH Kiel.
 
 ---
 
-## Project Structure
+## Why existing tools miss this
+
+| Tool | Reads code | Reads config | Compares the two |
+|---|---|---|---|
+| SonarQube | yes | no | **no** |
+| KubeLinter | no | yes | **no** |
+| dotenv-linter | no | yes (format only) | **no** |
+| Snyk / Trivy | dependencies only | no | **no** |
+| **Config Drift Detector** | **yes** | **yes** | **yes** |
+
+Every tool in that list is excellent inside its own artifact. None of them opens
+two different kinds of file and diffs them against each other. That gap is where
+this class of bug lives, and it is the gap this tool fills — **cross-artifact
+static analysis**.
+
+Grounded in Rahman et al. (ICSE 2019) and Zhang et al. (FSE 2018, ICSE 2021).
+
+---
+
+## How it works
 
 ```
-config-drift-detector/
-├── main.py                          # CLI entrypoint
-├── requirements.txt
-├── .driftignore.example
-├── scanners/
-│   ├── python/python_scanner.py     # Python AST scanner
-│   ├── java/
-│   │   ├── java_scanner_fallback.py # Python regex fallback (no build needed)
-│   │   ├── src/.../JavaScanner.java # Eclipse JDT scanner
-│   │   └── pom.xml                  # Maven build
-│   └── cpp/cpp_scanner.py           # C++ Tree-sitter / regex scanner
-├── parsers/
-│   ├── kubernetes_parser.py
-│   ├── docker_compose_parser.py
-│   ├── env_file_parser.py
-│   └── dockerfile_parser.py
-├── engine/drift_engine.py           # Set-comparison engine + DriftReport
-├── action/
-│   ├── action.yml                   # GitHub Action definition
-│   └── Dockerfile
-├── .github/workflows/drift-check.yml
-└── tests/                           # 23 unit tests + fixtures
+source code ──[ language scanner ]──┐
+                                     ├──> set difference ──> DriftReport ──> exit code
+deployment config ──[ parser ]──────┘
 ```
+
+1. **Scan source** for every environment variable the code reads, using a real
+   parser rather than a regex where one is available.
+2. **Parse config** for every variable declared.
+3. **Diff the two sets.**
+4. **Classify severity** and exit non-zero on critical drift.
+
+### Language scanners
+
+| Language | Method | Fallback |
+|---|---|---|
+| Python | `ast` module — proper AST walk | — |
+| Java | Eclipse JDT | regex scanner, no Maven build needed |
+| C++ | Tree-sitter | regex scanner |
+
+The fallbacks matter operationally: CI should not fail because a JDT build is
+unavailable on a runner.
+
+### Config parsers
+
+Kubernetes YAML · Docker Compose · Dockerfile · `.env`
+
+### Severity
+
+| Level | Condition | PR gate |
+|---|---|---|
+| `critical` | Variable has **no fallback default** in code — the service will crash | **blocks** |
+| `warning` | `os.getenv('X', 'default')` — degraded, not dead | reports |
+
+This distinction is what makes the gate usable. A check that blocks on every
+finding gets disabled within a week.
+
+`.driftignore` suppresses known false positives such as `PATH` and `JAVA_HOME`.
 
 ---
 
-## Quick Start
+## Use it in CI
+
+```yaml
+- uses: RakeshReddy26-bit/config-drift-detector@main
+  with:
+    source: ./src
+    config: ./k8s/deployment.yaml
+    languages: python,java
+    fail-on-drift: true
+```
+
+Or run it directly:
 
 ```bash
 pip install -r requirements.txt
+python main.py --source ./src --config ./k8s/deployment.yaml \
+               --languages python --fail-on-drift
+```
 
-# Basic scan
-python main.py --source src/ --config k8s/,docker-compose.yml,.env
+JSON output is available for pipelines that want to post their own annotations.
 
-# Fail CI on critical drift
-python main.py --source src/ --config k8s/ --fail-on-drift
+---
 
-# JSON output
-python main.py --source src/ --config k8s/ --json
+## Example
 
-# Run tests
-pip install pytest && pytest tests/ -v
+```
+Scanning code: sample_app.py
+  [FOUND IN CODE] os.getenv('DATABASE_URL')
+  [FOUND IN CODE] os.getenv('API_KEY')
+  [FOUND IN CODE] os.environ.get('REDIS_HOST')
+  [FOUND IN CODE] os.environ['STRIPE_SECRET']
+
+Scanning config: .env.example
+  [DECLARED IN CONFIG] DATABASE_URL
+  [DECLARED IN CONFIG] API_KEY
+  [DECLARED IN CONFIG] REDIS_HOST
+
+DRIFT DETECTED — 1 variable(s) missing from config
+    MISSING --> STRIPE_SECRET   [critical: no default in code]
+This Pull Request would be BLOCKED.
 ```
 
 ---
 
-## Demo: Detecting Drift
-
-```bash
-python main.py \
-  --source tests/fixtures/python,tests/fixtures/java,tests/fixtures/cpp \
-  --config tests/fixtures/configs/docker-compose.yml,tests/fixtures/configs/k8s-deployment.yaml \
-  --languages python,java,cpp \
-  --fail-on-drift
-```
-
-Output:
+## Layout
 
 ```
-Config Drift Detector
-==================================================
-  Scanning Python...     Found 5 static + 0 dynamic references
-  Scanning Java...       Found 5 static references
-  Scanning C++...        Found 4 static references
-  Parsing config files...  Found 8 declared variables in 2 path(s)
-
-DRIFT DETECTED -- 4 missing variable(s)
-
-Variable            Language  File                          Line  Severity
-------------------------------------------------------------------------
-SMTP_HOST           cpp       tests/fixtures/cpp/main.cpp   22    critical
-STRIPE_SECRET       java      PaymentService.java            13    critical
-STRIPE_WEBHOOK_URL  java      PaymentService.java            24    critical
-PAYMENT_TIMEOUT     java      PaymentService.java            17    warning
+main.py                  CLI entrypoint
+scanners/python/         AST scanner
+scanners/java/           Eclipse JDT scanner + regex fallback + pom.xml
+scanners/cpp/            Tree-sitter scanner + regex fallback
+parsers/                 kubernetes, docker_compose, dockerfile, env_file
+engine/drift_engine.py   set comparison + DriftReport
+action/                  GitHub Action definition and Dockerfile
+tests/                   23 unit tests + fixtures
 ```
 
-Exit code `1` → CI fails, PR is blocked.
+## Extending it
 
----
-
-## GitHub Action Usage
-
-```yaml
-- name: Check for config drift
-  uses: UduthaMurali/config-drift-detector@v1
-  with:
-    source-paths: 'src/'
-    config-paths: 'k8s/, docker-compose.yml, .env'
-    languages: 'java,python,cpp'
-    fail-on-drift: 'true'
-```
-
----
-
-## .driftignore
-
-```
-# System variables — always present in any environment
-PATH
-JAVA_HOME
-HOME
-USER
-```
-
----
-
-## Comparison with Existing Tools
-
-| Feature | This Tool | envgrd | DriftGuard |
-|---|---|---|---|
-| Python scanning (AST) | Yes | regex only | No |
-| Java scanning | JDT + fallback | No | No |
-| C++ scanning | Tree-sitter + regex | No | No |
-| K8s / Docker Compose | Yes | Yes | Yes (GitOps) |
-| GitHub Action + PR block | Yes | No | No |
-| JSON output | Yes | No | No |
-| .driftignore | Yes | No | No |
-
----
-
-## Academic Context
-
-- **Course**: Advanced Software Engineering — Release Engineering, HAW Kiel  
-- **Team**: Murali Udutha & Rakesh Reddy — HAW Kiel  
-- **Novelty**: First tool combining multi-language AST analysis (Java + Python + C++) with GitHub Action PR blocking for config drift
-
----
-
-## License
-
-MIT
+Adding a language means writing one scanner that emits a set of variable names.
+The comparison engine, severity logic, parsers and the Action do not change.
+Go support is a Go AST scanner and nothing else.
