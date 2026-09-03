@@ -81,10 +81,11 @@ finding gets disabled within a week.
 ## Use it in CI
 
 ```yaml
+- uses: actions/checkout@v4
 - uses: RakeshReddy26-bit/config-drift-detector@main
   with:
-    source: ./src
-    config: ./k8s/deployment.yaml
+    source-paths: src/
+    config-paths: k8s/deployment.yaml
     languages: python,java
     fail-on-drift: true
 ```
@@ -97,7 +98,9 @@ python main.py --source ./src --config ./k8s/deployment.yaml \
                --languages python --fail-on-drift
 ```
 
-JSON output is available for pipelines that want to post their own annotations.
+The action exposes `drift-detected`, `missing-count` and `report-json` as outputs, so a
+later step can annotate the PR or post to Slack. `--json` gives the same report
+on the CLI.
 
 ---
 
